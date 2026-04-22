@@ -26,5 +26,9 @@ class Settings(BaseSettings):
 
     whatsapp_api_version: str = "v21.0"
 
+    # Búsqueda web (DuckDuckGo, sin API key). Desactiva con false si no quieres tráfico saliente.
+    web_search_enabled: bool = True
+    web_search_max_results: int = 5
+
 
 settings = Settings()

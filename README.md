@@ -1,14 +1,33 @@
 # Logan IA (WhatsApp OS-Agent)
 
+**Versión actual: 1.0.1** · Rama sugerida: `release/1.0.1`
+
 Logan IA es un agente local que recibe mensajes desde **WhatsApp Cloud API**, razona con un LLM (por defecto **Ollama**) y ejecuta acciones en una PC (ej. crear un proyecto y abrir **Cursor**).
 
-## Qué hace (MVP)
+Repositorio: [https://github.com/Batery001/LoganIA](https://github.com/Batery001/LoganIA)
+
+## Qué hace (1.0.1)
 
 - Recibe mensajes por webhook (`messages`)
-- Usa Ollama para decidir acciones
-- Herramienta incluida:
-  - `create_dev_project(nombre)` → crea carpeta bajo `DEFAULT_PROJECTS_DIR` y abre Cursor en esa ruta
-- Memoria local con Chroma (preferencias/hechos por usuario)
+- **Historial de conversación** por usuario (`wa_id`): últimos mensajes en memoria para coherencia del hilo
+- Razona con **Ollama** y usa herramientas (LangChain agent)
+- **RAG Casa Logan**: índice y búsqueda sobre archivos de texto bajo la carpeta permitida
+- **Búsqueda web** (`search_web`, DuckDuckGo): opcional; con disparadores se ejecuta **búsqueda automática** y se inyectan snippets en el contexto
+- **Memoria larga** (Chroma): preferencias/hechos por usuario
+- **Herramientas**: `create_dev_project`, RAG, `search_web`, `remember_user_fact`
+- Webhook **serializado por usuario** (evita carreras al actualizar historial)
+- Normalización de **`wa_id`** (solo dígitos) para no partir la memoria entre formatos
+
+## Novedades 1.0.1
+
+| Área | Cambio |
+|------|--------|
+| Conversación | Buffer de historial (~15 mensajes), saludo canned solo si no hay charla reciente (~20 min) |
+| WhatsApp | Lock por `wa_id`; `normalize_whatsapp_wa_id` al parsear webhooks y en `/simulate` |
+| Respuestas | Sanitizado: JSON de herramientas, plantillas de saludo duplicadas, fugas “Soy Eres…”, disculpas falsas de indexado CASA LOGAN |
+| Web | `duckduckgo-search`; `WEB_SEARCH_ENABLED`; detección ampliada (“busca informacion”, “información de”, cardo mariano + intención, etc.); **auto-búsqueda** cuando aplica |
+| Prompt | Bloque “Chat hasta ahora”; reglas RAG vs internet; prohibido mezclar `create_dev_project` con charla de salud sin pedido explícito |
+| Tests | Cobertura de historial, sanitize, `wa_id`, hints web, query automática |
 
 ## Requisitos
 
@@ -60,9 +79,16 @@ Edita `.env` con tus valores.
 
 - `CHROMA_PATH` (ej. `./chroma_data`)
 
+### Búsqueda web (1.0.1)
+
+- `WEB_SEARCH_ENABLED` — `true` / `false` (por defecto `true` en código si no se define).
+- `WEB_SEARCH_MAX_RESULTS` — número de resultados DuckDuckGo (por defecto `5`).
+
 ## Arranque (simple)
 
 ### Opción 1: 1 ventana (servidor + túnel)
+
+Coloca `cloudflared.exe` en `tools/` (no va al repo; instálalo con `winget install Cloudflare.cloudflared` y copia el ejecutable) o ajusta la ruta en tu script de arranque.
 
 Ejecuta:
 
@@ -92,11 +118,17 @@ Ejecuta:
 ## Endpoints útiles
 
 - `GET /health` → `{"status":"ok"}`
-- `POST /simulate` → prueba el agente sin WhatsApp
+- `POST /simulate` → prueba el agente sin WhatsApp (`wa_id` + `text`)
 - Webhook:
   - `GET /` (verificación Meta con `hub.*`)
   - `GET /webhook/whatsapp` (también verificación)
   - `POST /` y `POST /webhook/whatsapp` (eventos)
+
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/ -q
+```
 
 ## Troubleshooting rápido
 
@@ -120,6 +152,14 @@ Ejecuta:
 ollama pull llama3.2
 ```
 
+### Historial “amnesia” al reiniciar
+
+- El buffer de conversación vive **en RAM del proceso**; al reiniciar el servidor se pierde. La memoria Chroma y los archivos locales se conservan.
+
+### Búsqueda web irrelevante o vacía
+
+- DuckDuckGo depende de la query; en 1.0.1 hay **búsqueda automática** con query enriquecida cuando el mensaje encaja con los disparadores. Puedes pedir explícitamente: *“busca en internet …”* con términos concretos.
+
 ## Instalación en servidor físico (Windows)
 
 Ver `installer/INSTALL.md`.
@@ -128,4 +168,3 @@ Ver `installer/INSTALL.md`.
 
 - **Nunca** subas `.env` al repo (contiene tokens/secret).
 - En producción, desactiva `WHATSAPP_ALLOW_UNSIGNED_WEBHOOKS`.
-

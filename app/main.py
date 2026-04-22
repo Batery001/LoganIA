@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -10,12 +11,40 @@ from pydantic import BaseModel, Field
 
 from app.agent_runner import run_logan_agent
 from app.config import settings
-from app.whatsapp import extract_incoming_texts, send_whatsapp_text, verify_signature
+from app.whatsapp import (
+    extract_incoming_texts,
+    normalize_whatsapp_wa_id,
+    send_whatsapp_text,
+    verify_signature,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("logan")
 
 app = FastAPI(title="Logan IA", version="0.1.0")
+
+# Un solo agente a la vez por wa_id (evita carreras en historial / Chroma si llegan varios POST seguidos).
+_wa_agent_locks: dict[str, asyncio.Lock] = {}
+
+
+def _agent_lock_for(wa_id: str) -> asyncio.Lock:
+    if wa_id not in _wa_agent_locks:
+        _wa_agent_locks[wa_id] = asyncio.Lock()
+    return _wa_agent_locks[wa_id]
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_LOG_DIR = _PROJECT_ROOT / "logs"
+_WEBHOOK_LOG = _LOG_DIR / "webhook.log"
+
+
+def _append_webhook_log(line: str) -> None:
+    try:
+        _LOG_DIR.mkdir(parents=True, exist_ok=True)
+        _WEBHOOK_LOG.open("a", encoding="utf-8").write(line.rstrip() + "\n")
+    except Exception:  # noqa: BLE001
+        # No fallar el webhook por un problema de log.
+        logger.exception("No se pudo escribir webhook.log")
 
 
 class SimulateBody(BaseModel):
@@ -44,6 +73,7 @@ def _whatsapp_verify_response(qs: QueryParams) -> Response:
     mode = qs.get("hub.mode")
     token = _normalize_hub_verify_token(qs.get("hub.verify_token"))
     challenge = qs.get("hub.challenge")
+    _append_webhook_log(f"VERIFY_GET mode={mode} token={'OK' if token == settings.whatsapp_verify_token else 'BAD'}")
     if mode == "subscribe" and token == settings.whatsapp_verify_token:
         if challenge is None:
             raise HTTPException(status_code=400, detail="Falta hub.challenge")
@@ -79,7 +109,11 @@ async def root_get(request: Request) -> Response:
 async def _whatsapp_events_handler(request: Request) -> dict[str, str]:
     raw = await request.body()
     sig = request.headers.get("X-Hub-Signature-256")
+    _append_webhook_log(
+        f"EVENT_POST bytes={len(raw)} sig={'yes' if bool(sig) else 'no'} path={request.url.path}"
+    )
     if not verify_signature(raw, sig):
+        _append_webhook_log("EVENT_POST signature=INVALID -> 401")
         raise HTTPException(status_code=401, detail="Firma inválida")
 
     try:
@@ -88,17 +122,18 @@ async def _whatsapp_events_handler(request: Request) -> dict[str, str]:
         raise HTTPException(status_code=400, detail="JSON inválido") from exc
     pairs = extract_incoming_texts(payload)
     if not pairs:
+        _append_webhook_log("EVENT_POST parsed_pairs=0 -> ignored")
         return {"status": "ignored"}
+    _append_webhook_log(f"EVENT_POST parsed_pairs={len(pairs)} -> processed")
 
-    async def handle_one(wa_id: str, text: str) -> None:
-        try:
-            reply = await run_logan_agent(wa_id, text)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Error en agente")
-            reply = f"Error interno al procesar el mensaje: {exc!s}"
-        await send_whatsapp_text(wa_id, reply)
-
-    await asyncio.gather(*(handle_one(wa_id, text) for wa_id, text in pairs))
+    for wa_id, text in pairs:
+        async with _agent_lock_for(wa_id):
+            try:
+                reply = await run_logan_agent(wa_id, text)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Error en agente")
+                reply = f"Error interno al procesar el mensaje: {exc!s}"
+            await send_whatsapp_text(wa_id, reply)
     return {"status": "processed"}
 
 
@@ -111,7 +146,8 @@ async def whatsapp_events(request: Request) -> dict[str, str]:
 
 @app.post("/simulate")
 async def simulate(body: SimulateBody) -> dict[str, str]:
-    reply = await run_logan_agent(body.wa_id, body.text)
+    wa = normalize_whatsapp_wa_id(body.wa_id)
+    reply = await run_logan_agent(wa, body.text)
     return {"reply": reply}
 
 
